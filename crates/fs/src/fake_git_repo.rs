@@ -1212,7 +1212,7 @@ impl GitRepository for FakeGitRepository {
                     continue;
                 }
                 let head = state.head_contents.get(path);
-                let index = state.index_contents.get(path);
+                let index = state.index_contents.get(path).or(head);
                 let worktree = worktree_files.get(path);
                 let (old, new) = match kind {
                     git::repository::DiffStatKind::Aggregate => (head, worktree),

@@ -27,6 +27,13 @@ pub enum DiffBase {
     Merge { base_ref: SharedString },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DiffScope {
+    Uncommitted,
+    Staged,
+    Unstaged,
+}
+
 impl DiffBase {
     pub fn is_merge_base(&self) -> bool {
         matches!(self, DiffBase::Merge { .. })
@@ -332,6 +339,15 @@ impl BranchDiff {
 
     #[instrument(skip_all)]
     pub fn load_buffers(&mut self, cx: &mut Context<Self>) -> Vec<DiffBuffer> {
+        self.load_buffers_for_scope(DiffScope::Uncommitted, cx)
+    }
+
+    #[instrument(skip_all)]
+    pub fn load_buffers_for_scope(
+        &mut self,
+        scope: DiffScope,
+        cx: &mut Context<Self>,
+    ) -> Vec<DiffBuffer> {
         let mut output = Vec::default();
         let Some(repo) = self.repo.clone() else {
             return output;
@@ -354,7 +370,7 @@ impl BranchDiff {
                 else {
                     continue;
                 };
-                if !status.has_changes() {
+                if !status.has_changes() || !Self::status_matches_scope(status, scope) {
                     continue;
                 }
 
@@ -363,7 +379,7 @@ impl BranchDiff {
                 else {
                     continue;
                 };
-                let task = Self::load_buffer(branch_diff, project_path, repo.clone(), cx);
+                let task = Self::load_buffer(branch_diff, project_path, repo.clone(), scope, cx);
 
                 output.push(DiffBuffer {
                     repo_path: item.repo_path.clone(),
@@ -383,8 +399,13 @@ impl BranchDiff {
                 let Some(project_path) = repo.read(cx).repo_path_to_project_path(&path, cx) else {
                     continue;
                 };
-                let task =
-                    Self::load_buffer(Some(branch_diff.clone()), project_path, repo.clone(), cx);
+                let task = Self::load_buffer(
+                    Some(branch_diff.clone()),
+                    project_path,
+                    repo.clone(),
+                    scope,
+                    cx,
+                );
 
                 let file_status = diff_status_to_file_status(branch_diff);
 
@@ -398,15 +419,24 @@ impl BranchDiff {
         output
     }
 
+    fn status_matches_scope(status: FileStatus, scope: DiffScope) -> bool {
+        match scope {
+            DiffScope::Uncommitted => true,
+            DiffScope::Staged => status.staging().has_staged(),
+            DiffScope::Unstaged => status.staging().has_unstaged(),
+        }
+    }
+
     #[instrument(skip_all)]
     fn load_buffer(
         branch_diff: Option<git::status::TreeDiffStatus>,
         project_path: crate::ProjectPath,
         repo: Entity<Repository>,
+        scope: DiffScope,
         cx: &Context<'_, Project>,
     ) -> Task<Result<(Entity<Buffer>, Entity<BufferDiff>, Entity<ConflictSet>)>> {
         let task = cx.spawn(async move |project, cx| {
-            let buffer = project
+            let mut buffer = project
                 .update(cx, |project, cx| project.open_buffer(project_path, cx))?
                 .await?;
 
@@ -424,11 +454,31 @@ impl BranchDiff {
                     })?
                     .await?
             } else {
-                project
-                    .update(cx, |project, cx| {
-                        project.open_uncommitted_diff(buffer.clone(), cx)
-                    })?
-                    .await?
+                match scope {
+                    DiffScope::Uncommitted => {
+                        project
+                            .update(cx, |project, cx| {
+                                project.open_uncommitted_diff(buffer.clone(), cx)
+                            })?
+                            .await?
+                    }
+                    DiffScope::Staged => {
+                        let (staged_buffer, diff) = project
+                            .update(cx, |project, cx| {
+                                project.open_staged_diff_buffer(buffer.clone(), cx)
+                            })?
+                            .await?;
+                        buffer = staged_buffer;
+                        diff
+                    }
+                    DiffScope::Unstaged => {
+                        project
+                            .update(cx, |project, cx| {
+                                project.open_unstaged_diff(buffer.clone(), cx)
+                            })?
+                            .await?
+                    }
+                }
             };
             let conflict_set = project
                 .update(cx, |project, cx| {

@@ -30,7 +30,7 @@ use project::{
     ConflictSet, Project, ProjectPath,
     git_store::{
         Repository,
-        branch_diff::{self, BranchDiffEvent, DiffBase},
+        branch_diff::{self, BranchDiffEvent, DiffBase, DiffScope},
     },
 };
 use settings::{GitPanelGroupBy, GitPanelSortBy, Settings, SettingsStore};
@@ -82,6 +82,7 @@ pub struct ProjectDiff {
     project: Entity<Project>,
     multibuffer: Entity<MultiBuffer>,
     branch_diff: Entity<branch_diff::BranchDiff>,
+    diff_scope: DiffScope,
     editor: Entity<SplittableEditor>,
     buffer_subscriptions: HashMap<Arc<RelPath>, BufferSubscriptions>,
     workspace: WeakEntity<Workspace>,
@@ -328,6 +329,16 @@ impl ProjectDiff {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        Self::deploy_at_with_scope(workspace, entry, DiffScope::Uncommitted, window, cx)
+    }
+
+    pub fn deploy_at_with_scope(
+        workspace: &mut Workspace,
+        entry: Option<GitStatusEntry>,
+        diff_scope: DiffScope,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
         telemetry::event!(
             "Git Diff Opened",
             source = if entry.is_some() {
@@ -338,9 +349,10 @@ impl ProjectDiff {
         );
         let intended_repo = workspace.project().read(cx).active_repository(cx);
 
-        let existing = workspace
-            .items_of_type::<Self>(cx)
-            .find(|item| matches!(item.read(cx).diff_base(cx), DiffBase::Head));
+        let existing = workspace.items_of_type::<Self>(cx).find(|item| {
+            let item = item.read(cx);
+            matches!(item.diff_base(cx), DiffBase::Head) && item.diff_scope == diff_scope
+        });
         let project_diff = if let Some(existing) = existing {
             existing.update(cx, |project_diff, cx| {
                 project_diff.move_to_beginning(window, cx);
@@ -350,8 +362,15 @@ impl ProjectDiff {
             existing
         } else {
             let workspace_handle = cx.entity();
-            let project_diff =
-                cx.new(|cx| Self::new(workspace.project().clone(), workspace_handle, window, cx));
+            let project_diff = cx.new(|cx| {
+                Self::new_with_scope(
+                    workspace.project().clone(),
+                    workspace_handle,
+                    diff_scope,
+                    window,
+                    cx,
+                )
+            });
             workspace.add_item_to_active_pane(
                 Box::new(project_diff.clone()),
                 None,
@@ -454,7 +473,14 @@ impl ProjectDiff {
                 branch_diff
             })?;
             cx.new_window_entity(|window, cx| {
-                Self::new_impl(branch_diff, project, workspace, window, cx)
+                Self::new_impl(
+                    branch_diff,
+                    project,
+                    workspace,
+                    DiffScope::Uncommitted,
+                    window,
+                    cx,
+                )
             })
         })
     }
@@ -479,7 +505,14 @@ impl ProjectDiff {
                 branch_diff
             })?;
             cx.new_window_entity(|window, cx| {
-                Self::new_impl(branch_diff, project, workspace, window, cx)
+                Self::new_impl(
+                    branch_diff,
+                    project,
+                    workspace,
+                    DiffScope::Uncommitted,
+                    window,
+                    cx,
+                )
             })
         })
     }
@@ -490,15 +523,26 @@ impl ProjectDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_scope(project, workspace, DiffScope::Uncommitted, window, cx)
+    }
+
+    fn new_with_scope(
+        project: Entity<Project>,
+        workspace: Entity<Workspace>,
+        diff_scope: DiffScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let branch_diff =
             cx.new(|cx| branch_diff::BranchDiff::new(DiffBase::Head, project.clone(), window, cx));
-        Self::new_impl(branch_diff, project, workspace, window, cx)
+        Self::new_impl(branch_diff, project, workspace, diff_scope, window, cx)
     }
 
     fn new_impl(
         branch_diff: Entity<branch_diff::BranchDiff>,
         project: Entity<Project>,
         workspace: Entity<Workspace>,
+        diff_scope: DiffScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -610,6 +654,7 @@ impl ProjectDiff {
             project,
             workspace: workspace.downgrade(),
             branch_diff,
+            diff_scope,
             focus_handle,
             editor,
             multibuffer,
@@ -626,6 +671,10 @@ impl ProjectDiff {
 
     pub fn diff_base<'a>(&'a self, cx: &'a App) -> &'a DiffBase {
         self.branch_diff.read(cx).diff_base()
+    }
+
+    pub fn diff_scope(&self) -> DiffScope {
+        self.diff_scope
     }
 
     pub fn move_to_entry(
@@ -983,7 +1032,7 @@ impl ProjectDiff {
     pub async fn refresh(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> Result<()> {
         let entries = this.update(cx, |this, cx| {
             let (repo, buffers_to_load) = this.branch_diff.update(cx, |branch_diff, cx| {
-                let load_buffers = branch_diff.load_buffers(cx);
+                let load_buffers = branch_diff.load_buffers_for_scope(this.diff_scope, cx);
                 (branch_diff.repo().cloned(), load_buffers)
             });
             let mut previous_paths = this
@@ -1207,6 +1256,22 @@ fn tree_sort_path(repo_path: &RelPath) -> Arc<RelPath> {
         .unwrap_or_else(|_| repo_path.into_arc())
 }
 
+fn diff_scope_tab_content_text(diff_scope: DiffScope) -> &'static str {
+    match diff_scope {
+        DiffScope::Uncommitted => "Uncommitted Changes",
+        DiffScope::Staged => "Staged Changes",
+        DiffScope::Unstaged => "Unstaged Changes",
+    }
+}
+
+fn diff_scope_tab_tooltip_text(diff_scope: DiffScope) -> &'static str {
+    match diff_scope {
+        DiffScope::Uncommitted => "Project Diff",
+        DiffScope::Staged => "Staged Project Diff",
+        DiffScope::Unstaged => "Unstaged Project Diff",
+    }
+}
+
 impl EventEmitter<EditorEvent> for ProjectDiff {}
 
 impl Focusable for ProjectDiff {
@@ -1253,7 +1318,7 @@ impl Item for ProjectDiff {
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
         match self.diff_base(cx) {
-            DiffBase::Head => Some("Project Diff".into()),
+            DiffBase::Head => Some(diff_scope_tab_tooltip_text(self.diff_scope).into()),
             DiffBase::Merge { .. } => Some("Branch Diff".into()),
         }
     }
@@ -1270,7 +1335,7 @@ impl Item for ProjectDiff {
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         match self.branch_diff.read(cx).diff_base() {
-            DiffBase::Head => "Uncommitted Changes".into(),
+            DiffBase::Head => diff_scope_tab_content_text(self.diff_scope).into(),
             DiffBase::Merge { base_ref } => format!("Changes since {}", base_ref).into(),
         }
     }
@@ -1339,8 +1404,9 @@ impl Item for ProjectDiff {
         let Some(workspace) = self.workspace.upgrade() else {
             return Task::ready(None);
         };
+        let diff_scope = self.diff_scope;
         Task::ready(Some(cx.new(|cx| {
-            ProjectDiff::new(self.project.clone(), workspace, window, cx)
+            ProjectDiff::new_with_scope(self.project.clone(), workspace, diff_scope, window, cx)
         })))
     }
 
@@ -1525,15 +1591,15 @@ impl SerializableItem for ProjectDiff {
     ) -> Task<Result<Entity<Self>>> {
         let db = persistence::ProjectDiffDb::global(cx);
         window.spawn(cx, async move |cx| {
-            let diff_base = db.get_diff_base(item_id, workspace_id)?;
+            let (diff_base, diff_scope) = db.get_diff(item_id, workspace_id)?;
 
             let diff = cx.update(|window, cx| {
                 let branch_diff = cx
                     .new(|cx| branch_diff::BranchDiff::new(diff_base, project.clone(), window, cx));
                 let workspace = workspace.upgrade().context("workspace gone")?;
-                anyhow::Ok(
-                    cx.new(|cx| ProjectDiff::new_impl(branch_diff, project, workspace, window, cx)),
-                )
+                anyhow::Ok(cx.new(|cx| {
+                    ProjectDiff::new_impl(branch_diff, project, workspace, diff_scope, window, cx)
+                }))
             })??;
 
             Ok(diff)
@@ -1550,11 +1616,12 @@ impl SerializableItem for ProjectDiff {
     ) -> Option<Task<Result<()>>> {
         let workspace_id = workspace.database_id()?;
         let diff_base = self.diff_base(cx).clone();
+        let diff_scope = self.diff_scope;
 
         let db = persistence::ProjectDiffDb::global(cx);
         Some(cx.background_spawn({
             async move {
-                db.save_diff_base(item_id, workspace_id, diff_base.clone())
+                db.save_diff(item_id, workspace_id, diff_base, diff_scope)
                     .await
             }
         }))
@@ -1572,7 +1639,7 @@ mod persistence {
         sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
         sqlez_macros::sql,
     };
-    use project::git_store::branch_diff::DiffBase;
+    use project::git_store::branch_diff::{DiffBase, DiffScope};
     use workspace::{ItemId, WorkspaceDb, WorkspaceId};
 
     pub struct ProjectDiffDb(ThreadSafeConnection);
@@ -1597,17 +1664,18 @@ mod persistence {
     db::static_connection!(ProjectDiffDb, [WorkspaceDb]);
 
     impl ProjectDiffDb {
-        pub async fn save_diff_base(
+        pub async fn save_diff(
             &self,
             item_id: ItemId,
             workspace_id: WorkspaceId,
             diff_base: DiffBase,
+            diff_scope: DiffScope,
         ) -> anyhow::Result<()> {
             self.write(move |connection| {
                 let sql_stmt = sql!(
                     INSERT OR REPLACE INTO project_diffs(item_id, workspace_id, diff_base) VALUES (?, ?, ?)
                 );
-                let diff_base_str = serde_json::to_string(&diff_base)?;
+                let diff_base_str = serde_json::to_string(&(diff_base, diff_scope))?;
                 let mut query = connection.exec_bound::<(ItemId, WorkspaceId, String)>(sql_stmt)?;
                 query((item_id, workspace_id, diff_base_str)).context(format!(
                     "exec_bound failed to execute or parse for: {}",
@@ -1617,24 +1685,31 @@ mod persistence {
             .await
         }
 
-        pub fn get_diff_base(
+        pub fn get_diff(
             &self,
             item_id: ItemId,
             workspace_id: WorkspaceId,
-        ) -> anyhow::Result<DiffBase> {
+        ) -> anyhow::Result<(DiffBase, DiffScope)> {
             let sql_stmt =
                 sql!(SELECT diff_base FROM project_diffs WHERE item_id =  ?AND workspace_id =  ?);
-            let diff_base_str = self.select_row_bound::<(ItemId, WorkspaceId), String>(sql_stmt)?(
-                (item_id, workspace_id),
-            )
+            let diff_str = self.select_row_bound::<(ItemId, WorkspaceId), String>(sql_stmt)?((
+                item_id,
+                workspace_id,
+            ))
             .context(::std::format!(
-                "Error in get_diff_base, select_row_bound failed to execute or parse for: {}",
+                "Error in get_diff, select_row_bound failed to execute or parse for: {}",
                 sql_stmt
             ))?;
-            let Some(diff_base_str) = diff_base_str else {
-                return Ok(DiffBase::Head);
+            let Some(diff_str) = diff_str else {
+                return Ok((DiffBase::Head, DiffScope::Uncommitted));
             };
-            serde_json::from_str(&diff_base_str).context("deserializing diff base")
+            if let Ok((diff_base, diff_scope)) = serde_json::from_str(&diff_str) {
+                Ok((diff_base, diff_scope))
+            } else {
+                let diff_base =
+                    serde_json::from_str(&diff_str).context("deserializing diff base")?;
+                Ok((diff_base, DiffScope::Uncommitted))
+            }
         }
     }
 }
@@ -2135,6 +2210,76 @@ mod tests {
             editor::init(cx);
             crate::init(cx);
         });
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_scope(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "foo.txt": "worktree\n",
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        fs.set_head_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("foo.txt", "head\n".into())],
+            "deadbeef",
+        );
+        fs.set_index_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("foo.txt", "index\n".into())],
+        );
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let staged_diff = cx.new_window_entity(|window, cx| {
+            ProjectDiff::new_with_scope(
+                project.clone(),
+                workspace.clone(),
+                DiffScope::Staged,
+                window,
+                cx,
+            )
+        });
+        let unstaged_diff = cx.new_window_entity(|window, cx| {
+            ProjectDiff::new_with_scope(project.clone(), workspace, DiffScope::Unstaged, window, cx)
+        });
+        cx.run_until_parked();
+
+        let staged_editor =
+            staged_diff.read_with(cx, |diff, cx| diff.editor.read(cx).rhs_editor().clone());
+        assert_state_with_diff(
+            &staged_editor,
+            cx,
+            &"
+                - ˇhead
+                + index
+            "
+            .unindent(),
+        );
+        assert_eq!(
+            staged_diff.read_with(cx, |diff, cx| diff.excerpt_file_paths(cx)),
+            vec!["foo.txt"]
+        );
+
+        let unstaged_editor =
+            unstaged_diff.read_with(cx, |diff, cx| diff.editor.read(cx).rhs_editor().clone());
+        assert_state_with_diff(
+            &unstaged_editor,
+            cx,
+            &"
+                - ˇindex
+                + worktree
+            "
+            .unindent(),
+        );
     }
 
     #[gpui::test]
