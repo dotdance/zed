@@ -11,6 +11,9 @@
 .blob_store
 .build
 .claude/settings.local.json
+.worktrees/
+tmp/
+.memsearch/
 .envrc
 .flatpak-builder
 .idea
