@@ -4353,19 +4353,21 @@ impl GitPanel {
         }
 
         if !is_tree_view {
-            let sort_entries = |entries: &mut Vec<GitStatusEntry>| match sort_by {
-                GitPanelSortBy::Path => entries.sort_by(|a, b| a.repo_path.cmp(&b.repo_path)),
+            let sort_entries = |entries: &mut Vec<GitStatusRow>| match sort_by {
+                GitPanelSortBy::Path => entries.sort_by(|a, b| a.entry.repo_path.cmp(&b.entry.repo_path)),
                 GitPanelSortBy::Name => entries.sort_by(|a, b| {
-                    a.repo_path
+                    a.entry
+                        .repo_path
                         .file_name()
-                        .cmp(&b.repo_path.file_name())
-                        .then_with(|| a.repo_path.cmp(&b.repo_path))
+                        .cmp(&b.entry.repo_path.file_name())
+                        .then_with(|| a.entry.repo_path.cmp(&b.entry.repo_path))
                 }),
             };
 
             sort_entries(&mut conflict_entries);
-            sort_entries(&mut changed_entries);
-            sort_entries(&mut new_entries);
+            sort_entries(&mut staged_entries);
+            sort_entries(&mut unstaged_entries);
+            sort_entries(&mut untracked_entries);
         }
 
         let mut push_entry =
@@ -4418,7 +4420,7 @@ impl GitPanel {
                         continue;
                     }
 
-                    if section != Section::Tracked || group_by_status {
+                    if group_by_status {
                         push_entry(
                             self,
                             GitListEntry::Header(GitHeaderEntry { header: section }),
@@ -4455,18 +4457,13 @@ impl GitPanel {
                         continue;
                     }
 
-                    if section != Section::Tracked || group_by_status {
+                    if group_by_status {
                         push_entry(
                             self,
                             GitListEntry::Header(GitHeaderEntry { header: section }),
                             true,
                             None,
                         );
-                    }
-
-                    let mut entries = entries;
-                    if sort_by_path {
-                        entries.sort_by(|a, b| a.entry.repo_path.cmp(&b.entry.repo_path));
                     }
 
                     for entry in entries {
