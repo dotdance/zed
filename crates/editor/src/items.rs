@@ -53,7 +53,7 @@ use workspace::{
     },
 };
 use workspace::{
-    Pane, TabBarSettings, WorkspaceSettings,
+    MarkedBufferForComparison, Pane, TabBarSettings, WorkspaceSettings,
     item::{FollowEvent, ProjectItemKind},
     searchable::SearchOptions,
 };
@@ -834,6 +834,21 @@ impl Item for Editor {
 
     fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
         self.active_buffer(cx)?.read(cx).project_path(cx)
+    }
+
+    fn marked_buffer_for_comparison(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<MarkedBufferForComparison> {
+        if !self.buffer.read(cx).is_singleton() {
+            return None;
+        }
+        let buffer = self.active_buffer(cx)?;
+        Some(MarkedBufferForComparison {
+            buffer: buffer.downgrade(),
+            title: self.tab_content_text(0, cx),
+            tooltip: self.tab_tooltip_text(cx),
+        })
     }
 
     fn can_save_as(&self, cx: &App) -> bool {

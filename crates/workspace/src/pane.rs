@@ -3094,6 +3094,9 @@ impl Pane {
                 let pane = pane.clone();
                 let menu_context = menu_context.clone();
                 let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
+                let can_compare_tab = item_handle.marked_buffer_for_comparison(cx).is_some();
+                let select_item_for_compare = item_handle.boxed_clone();
+                let compare_item = item_handle.boxed_clone();
                 ContextMenu::build(window, cx, move |mut menu, window, cx| {
                     let close_active_item_action = CloseActiveItem {
                         save_intent: None,
@@ -3251,6 +3254,58 @@ impl Pane {
                                     }
                                 }),
                             );
+                        }
+
+                        if can_compare_tab {
+                            let can_compare_with_selected = pane
+                                .read(cx)
+                                .workspace
+                                .upgrade()
+                                .and_then(|workspace| {
+                                    workspace
+                                        .read(cx)
+                                        .marked_item_for_comparison()
+                                        .map(|marked_item| marked_item.id() != item_id)
+                                })
+                                .unwrap_or(false);
+
+                            menu = menu
+                                .separator()
+                                .entry(
+                                    "Select for Compare",
+                                    None,
+                                    window.handler_for(&pane, move |pane, _, cx| {
+                                        let Some(workspace) = pane.workspace.upgrade() else {
+                                            return;
+                                        };
+                                        workspace.update(cx, |workspace, cx| {
+                                            workspace.mark_item_for_comparison(
+                                                &*select_item_for_compare,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                )
+                                .item(ContextMenuItem::Entry(
+                                    ContextMenuEntry::new("Compare with Selected")
+                                        .disabled(!can_compare_with_selected)
+                                        .handler(window.handler_for(
+                                            &pane,
+                                            move |pane, window, cx| {
+                                                let Some(workspace) = pane.workspace.upgrade()
+                                                else {
+                                                    return;
+                                                };
+                                                workspace.update(cx, |workspace, cx| {
+                                                    workspace.compare_marked_buffer_with_item(
+                                                        &*compare_item,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )),
+                                ));
                         }
 
                         if let Some(entry) = single_entry_to_resolve {

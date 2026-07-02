@@ -1,6 +1,7 @@
 use crate::{
     CollaboratorId, DelayedDebouncedEditAction, FollowableViewRegistry, ItemNavHistory,
-    SerializableItemRegistry, ToolbarItemLocation, ViewId, Workspace, WorkspaceId,
+    MarkedBufferForComparison, SerializableItemRegistry, ToolbarItemLocation, ViewId, Workspace,
+    WorkspaceId,
     invalid_item_view::InvalidItemView,
     pane::{self, Pane},
     persistence::model::ItemId,
@@ -393,6 +394,14 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         false
     }
 
+    /// Returns the buffer metadata used by the tab comparison menu.
+    fn marked_buffer_for_comparison(
+        &self,
+        _cx: &mut Context<Self>,
+    ) -> Option<MarkedBufferForComparison> {
+        None
+    }
+
     /// Returns additional actions to add to the tab's context menu.
     /// Each entry is a label and an action to dispatch.
     fn tab_extra_context_menu_actions(
@@ -579,6 +588,7 @@ pub trait ItemHandle: 'static + Send {
         window: &mut Window,
         cx: &mut App,
     ) -> bool;
+    fn marked_buffer_for_comparison(&self, cx: &mut App) -> Option<MarkedBufferForComparison>;
     fn tab_extra_context_menu_actions(
         &self,
         window: &mut Window,
@@ -1170,6 +1180,10 @@ impl<T: Item> ItemHandle for Entity<T> {
         self.update(cx, |this, cx| {
             this.handle_drop(active_pane, dropped, window, cx)
         })
+    }
+
+    fn marked_buffer_for_comparison(&self, cx: &mut App) -> Option<MarkedBufferForComparison> {
+        self.update(cx, |this, cx| this.marked_buffer_for_comparison(cx))
     }
 
     fn tab_extra_context_menu_actions(

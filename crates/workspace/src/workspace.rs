@@ -63,9 +63,10 @@ use gpui::{
     Action, AnyEntity, AnyView, AnyWeakView, App, AsyncApp, AsyncWindowContext, Axis, Bounds,
     Context, CursorStyle, Decorations, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, Global, HitboxBehavior, Hsla, KeyContext, Keystroke, ManagedView, MouseButton,
-    PathPromptOptions, Point, PromptLevel, Render, ResizeEdge, Size, Stateful, Subscription,
-    SystemWindowTabController, Task, TaskExt, Tiling, WeakEntity, WindowBounds, WindowHandle,
-    WindowId, WindowOptions, actions, canvas, point, relative, size, transparent_black,
+    PathPromptOptions, Point, PromptLevel, Render, ResizeEdge, SharedString, Size, Stateful,
+    Subscription, SystemWindowTabController, Task, TaskExt, Tiling, WeakEntity, WindowBounds,
+    WindowHandle, WindowId, WindowOptions, actions, canvas, point, relative, size,
+    transparent_black,
 };
 pub use history_manager::*;
 pub use item::{
@@ -1343,6 +1344,21 @@ type PromptForOpenPath = Box<
     ) -> oneshot::Receiver<Option<Vec<PathBuf>>>,
 >;
 
+type OpenBufferComparison = Box<
+    dyn Fn(
+        Entity<Buffer>,
+        Entity<Buffer>,
+        SharedString,
+        SharedString,
+        Option<SharedString>,
+        Option<SharedString>,
+        Entity<Project>,
+        WeakEntity<Workspace>,
+        &mut Window,
+        &mut Context<Workspace>,
+    ),
+>;
+
 #[derive(Default)]
 struct DispatchingKeystrokes {
     dispatched: HashSet<Vec<Keystroke>>,
@@ -1423,6 +1439,15 @@ pub struct Workspace {
     active_workspace_id: Option<Rc<Cell<EntityId>>>,
     active_worktree_creation: ActiveWorktreeCreation,
     deferred_save_items: Vec<Box<dyn WeakItemHandle>>,
+    marked_item_for_comparison: Option<Box<dyn WeakItemHandle>>,
+    open_buffer_comparison: Option<OpenBufferComparison>,
+}
+
+#[derive(Clone)]
+pub struct MarkedBufferForComparison {
+    pub buffer: WeakEntity<Buffer>,
+    pub title: SharedString,
+    pub tooltip: Option<SharedString>,
 }
 
 impl EventEmitter<Event> for Workspace {}
@@ -1870,6 +1895,8 @@ impl Workspace {
             open_in_dev_container: false,
             _dev_container_task: None,
             deferred_save_items: Vec::new(),
+            marked_item_for_comparison: None,
+            open_buffer_comparison: None,
         }
     }
 
@@ -2962,6 +2989,158 @@ impl Workspace {
     pub fn set_prompt_for_open_path(&mut self, prompt: PromptForOpenPath) {
         self.on_prompt_for_open_path = Some(prompt)
     }
+    pub fn set_open_buffer_comparison(
+        &mut self,
+        open_buffer_comparison: impl Fn(
+            Entity<Buffer>,
+            Entity<Buffer>,
+            SharedString,
+            SharedString,
+            Option<SharedString>,
+            Option<SharedString>,
+            Entity<Project>,
+            WeakEntity<Workspace>,
+            &mut Window,
+            &mut Context<Workspace>,
+        ) + 'static,
+    ) {
+        self.open_buffer_comparison = Some(Box::new(open_buffer_comparison));
+    }
+
+    pub fn mark_item_for_comparison(
+        &mut self,
+        item: &dyn ItemHandle,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if item.marked_buffer_for_comparison(cx).is_some() {
+            self.marked_item_for_comparison = Some(item.downgrade_item());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn compare_marked_buffer_with_item(
+        &mut self,
+        item: &dyn ItemHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(new_buffer) = item.marked_buffer_for_comparison(cx) else {
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "Tab cannot be compared",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+
+        self.compare_marked_buffer_with(new_buffer, window, cx);
+    }
+
+    pub fn compare_marked_buffer_with(
+        &mut self,
+        new_buffer: MarkedBufferForComparison,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(old_item) = self.marked_item_for_comparison.as_ref() else {
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "Select a text tab for comparison first",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+        let Some(old_item) = old_item.upgrade() else {
+            self.clear_marked_item_for_comparison();
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "Selected tab is no longer available",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+        let Some(old_buffer) = old_item.marked_buffer_for_comparison(cx) else {
+            self.clear_marked_item_for_comparison();
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "Selected tab is no longer available",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+        let Some(old_buffer_entity) = old_buffer.buffer.upgrade() else {
+            self.clear_marked_item_for_comparison();
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "Selected tab is no longer available",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+        let Some(new_buffer_entity) = new_buffer.buffer.upgrade() else {
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "Tab cannot be compared",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+        if old_buffer_entity == new_buffer_entity {
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "Select a different tab to compare",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        }
+        let Some(open_buffer_comparison) = self.open_buffer_comparison.as_ref() else {
+            self.show_toast(
+                Toast::new(
+                    NotificationId::unique::<Workspace>(),
+                    "File comparison is unavailable",
+                )
+                .autohide(),
+                cx,
+            );
+            return;
+        };
+
+        open_buffer_comparison(
+            old_buffer_entity,
+            new_buffer_entity,
+            old_buffer.title,
+            new_buffer.title,
+            old_buffer.tooltip,
+            new_buffer.tooltip,
+            self.project().clone(),
+            self.weak_handle(),
+            window,
+            cx,
+        );
+    }
 
     pub fn set_terminal_provider(&mut self, provider: impl TerminalProvider + 'static) {
         self.terminal_provider = Some(Box::new(provider));
@@ -3941,6 +4120,14 @@ impl Workspace {
 
     fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
         self.active_item(cx).and_then(|item| item.project_path(cx))
+    }
+
+    pub fn marked_item_for_comparison(&self) -> Option<&dyn WeakItemHandle> {
+        self.marked_item_for_comparison.as_deref()
+    }
+
+    pub fn clear_marked_item_for_comparison(&mut self) {
+        self.marked_item_for_comparison = None;
     }
 
     pub fn most_recent_active_path(&self, cx: &App) -> Option<PathBuf> {

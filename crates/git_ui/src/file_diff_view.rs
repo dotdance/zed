@@ -6,7 +6,7 @@ use editor::{Editor, EditorEvent, EditorSettings, MultiBuffer, SplittableEditor}
 use futures::{FutureExt, select_biased};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, IntoElement, Render, Task, WeakEntity, Window,
+    Focusable, Font, IntoElement, Render, Task, TaskExt, WeakEntity, Window,
 };
 use language::{Buffer, HighlightedText};
 use project::{Project, ProjectPath};
@@ -30,11 +30,48 @@ pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
     old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
+    old_title: SharedString,
+    new_title: SharedString,
+    old_tooltip: Option<SharedString>,
+    new_tooltip: Option<SharedString>,
     buffer_changes_tx: watch::Sender<()>,
     _recalculate_diff_task: Task<Result<()>>,
 }
 
 const RECALCULATE_DIFF_DEBOUNCE: Duration = Duration::from_millis(250);
+
+pub fn register(workspace: &mut Workspace) {
+    workspace.set_open_buffer_comparison(
+        |old_buffer,
+         new_buffer,
+         old_title,
+         new_title,
+         old_tooltip,
+         new_tooltip,
+         project,
+         workspace,
+         window,
+         cx| {
+            window
+                .spawn(cx, async move |cx| {
+                    FileDiffView::open_buffers(
+                        old_buffer,
+                        new_buffer,
+                        old_title,
+                        new_title,
+                        old_tooltip,
+                        new_tooltip,
+                        project,
+                        workspace,
+                        cx,
+                    )
+                    .await?;
+                    anyhow::Ok(())
+                })
+                .detach_and_log_err(cx);
+        },
+    );
+}
 
 impl FileDiffView {
     #[ztracing::instrument(skip_all)]
@@ -54,35 +91,106 @@ impl FileDiffView {
                 .update(cx, |project, cx| project.open_local_buffer(&new_path, cx))
                 .await?;
 
+            let old_title = title_for_buffer(&old_buffer, cx)?;
+            let new_title = title_for_buffer(&new_buffer, cx)?;
+            let old_tooltip = tooltip_for_buffer(&old_buffer, cx)?;
+            let new_tooltip = tooltip_for_buffer(&new_buffer, cx)?;
+
             let buffer_diff = build_buffer_diff(&old_buffer, &new_buffer, cx).await?;
 
             workspace.update_in(cx, |workspace, window, cx| {
-                let workspace_entity = cx.entity();
-                let diff_view = cx.new(|cx| {
-                    FileDiffView::new(
-                        old_buffer,
-                        new_buffer,
-                        buffer_diff,
-                        project.clone(),
-                        workspace_entity,
-                        window,
-                        cx,
-                    )
-                });
-
-                let pane = workspace.active_pane();
-                pane.update(cx, |pane, cx| {
-                    pane.add_item(Box::new(diff_view.clone()), true, true, None, window, cx);
-                });
-
-                diff_view
+                Self::open_with_diff(
+                    old_buffer,
+                    new_buffer,
+                    old_title,
+                    new_title,
+                    old_tooltip,
+                    new_tooltip,
+                    buffer_diff,
+                    project,
+                    workspace,
+                    window,
+                    cx,
+                )
             })
         })
+    }
+
+    async fn open_buffers(
+        old_buffer: Entity<Buffer>,
+        new_buffer: Entity<Buffer>,
+        old_title: SharedString,
+        new_title: SharedString,
+        old_tooltip: Option<SharedString>,
+        new_tooltip: Option<SharedString>,
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut AsyncApp,
+    ) -> Result<Entity<Self>> {
+        let buffer_diff = build_buffer_diff(&old_buffer, &new_buffer, cx).await?;
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            Self::open_with_diff(
+                old_buffer,
+                new_buffer,
+                old_title,
+                new_title,
+                old_tooltip,
+                new_tooltip,
+                buffer_diff,
+                project,
+                workspace,
+                window,
+                cx,
+            )
+        })
+    }
+
+    fn open_with_diff(
+        old_buffer: Entity<Buffer>,
+        new_buffer: Entity<Buffer>,
+        old_title: SharedString,
+        new_title: SharedString,
+        old_tooltip: Option<SharedString>,
+        new_tooltip: Option<SharedString>,
+        diff: Entity<BufferDiff>,
+        project: Entity<Project>,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
+        let workspace_entity = cx.entity();
+        let diff_view = cx.new(|cx| {
+            FileDiffView::new(
+                old_buffer,
+                new_buffer,
+                old_title,
+                new_title,
+                old_tooltip,
+                new_tooltip,
+                diff,
+                project,
+                workspace_entity,
+                window,
+                cx,
+            )
+        });
+
+        let pane = workspace.active_pane();
+        pane.update(cx, |pane, cx| {
+            pane.add_item(Box::new(diff_view.clone()), true, true, None, window, cx);
+        });
+
+        diff_view
     }
 
     pub fn new(
         old_buffer: Entity<Buffer>,
         new_buffer: Entity<Buffer>,
+        old_title: SharedString,
+        new_title: SharedString,
+        old_tooltip: Option<SharedString>,
+        new_tooltip: Option<SharedString>,
         diff: Entity<BufferDiff>,
         project: Entity<Project>,
         workspace: Entity<Workspace>,
@@ -130,6 +238,10 @@ impl FileDiffView {
             buffer_changes_tx,
             old_buffer,
             new_buffer,
+            old_title,
+            new_title,
+            old_tooltip,
+            new_tooltip,
             _recalculate_diff_task: cx.spawn(async move |this, cx| {
                 while buffer_changes_rx.recv().await.is_ok() {
                     loop {
@@ -165,6 +277,28 @@ impl FileDiffView {
             }),
         }
     }
+}
+
+fn title_for_buffer(buffer: &Entity<Buffer>, cx: &mut AsyncApp) -> Result<SharedString> {
+    Ok(buffer.read_with(cx, |buffer, cx| {
+        buffer
+            .file()
+            .and_then(|file| {
+                file.full_path(cx)
+                    .file_name()
+                    .map(|file_name| SharedString::from(file_name.to_string_lossy().to_string()))
+            })
+            .unwrap_or_else(|| "untitled".into())
+    }))
+}
+
+fn tooltip_for_buffer(buffer: &Entity<Buffer>, cx: &mut AsyncApp) -> Result<Option<SharedString>> {
+    let tooltip = buffer.read_with(cx, |buffer, cx| {
+        buffer.file().map(|file| {
+            SharedString::from(file.full_path(cx).compact().to_string_lossy().into_owned())
+        })
+    });
+    Ok(tooltip)
 }
 
 #[ztracing::instrument(skip_all)]
@@ -223,39 +357,15 @@ impl Item for FileDiffView {
             .into_any_element()
     }
 
-    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        let title_text = |buffer: &Entity<Buffer>| {
-            buffer
-                .read(cx)
-                .file()
-                .and_then(|file| {
-                    Some(
-                        file.full_path(cx)
-                            .file_name()?
-                            .to_string_lossy()
-                            .to_string(),
-                    )
-                })
-                .unwrap_or_else(|| "untitled".into())
-        };
-        let old_filename = title_text(&self.old_buffer);
-        let new_filename = title_text(&self.new_buffer);
-
-        format!("{old_filename} ↔ {new_filename}").into()
+    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        format!("{} ↔ {}", self.old_title, self.new_title).into()
     }
 
-    fn tab_tooltip_text(&self, cx: &App) -> Option<ui::SharedString> {
-        let path = |buffer: &Entity<Buffer>| {
-            buffer
-                .read(cx)
-                .file()
-                .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
-                .unwrap_or_else(|| "untitled".into())
-        };
-        let old_path = path(&self.old_buffer);
-        let new_path = path(&self.new_buffer);
+    fn tab_tooltip_text(&self, _cx: &App) -> Option<ui::SharedString> {
+        let old_tooltip = self.old_tooltip.as_ref().unwrap_or(&self.old_title);
+        let new_tooltip = self.new_tooltip.as_ref().unwrap_or(&self.new_title);
 
-        Some(format!("{old_path} ↔ {new_path}").into())
+        Some(format!("{old_tooltip} ↔ {new_tooltip}").into())
     }
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
@@ -530,6 +640,71 @@ mod tests {
                     path!("test/old_file.txt"),
                     path!("test/new_file.txt")
                 )
+            );
+        })
+    }
+
+    #[gpui::test]
+    async fn test_diff_view_from_buffers(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), serde_json::json!({})).await;
+        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let (old_buffer, new_buffer) = cx.update(|_, cx| {
+            (
+                cx.new(|cx| Buffer::local("old line 1\nline 2\n", cx)),
+                cx.new(|cx| Buffer::local("new line 1\nline 2\n", cx)),
+            )
+        });
+
+        let diff_view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                window.spawn(cx, {
+                    let project = project.clone();
+                    let workspace = workspace.weak_handle();
+                    async move |cx| {
+                        FileDiffView::open_buffers(
+                            old_buffer,
+                            new_buffer,
+                            "Untitled-1".into(),
+                            "Untitled-2".into(),
+                            None,
+                            None,
+                            project,
+                            workspace,
+                            cx,
+                        )
+                        .await
+                    }
+                })
+            })
+            .await
+            .expect("open buffer diff view");
+
+        assert_state_with_diff(
+            &diff_view.read_with(cx, |diff_view, cx| {
+                diff_view.editor.read(cx).rhs_editor().clone()
+            }),
+            cx,
+            &unindent(
+                "
+                - old line 1
+                + ˇnew line 1
+                  line 2
+                ",
+            ),
+        );
+
+        diff_view.read_with(cx, |diff_view, cx| {
+            assert_eq!(diff_view.tab_content_text(0, cx), "Untitled-1 ↔ Untitled-2");
+            assert_eq!(
+                diff_view.tab_tooltip_text(cx).as_deref(),
+                Some("Untitled-1 ↔ Untitled-2")
             );
         })
     }
