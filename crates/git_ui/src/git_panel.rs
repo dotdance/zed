@@ -51,7 +51,7 @@ use menu;
 use multi_buffer::ExcerptBoundaryInfo;
 use notifications::status_toast::StatusToast;
 use panel::PanelHeader;
-use project::git_store::GitAccess;
+use project::git_store::{GitAccess, branch_diff::DiffScope};
 use project::{
     Fs, Project, ProjectPath,
     git_store::{
@@ -439,6 +439,13 @@ impl GitStatusRow {
         GitEntryKey {
             repo_path: self.entry.repo_path.clone(),
             section: self.section,
+        }
+    }
+
+    fn diff_scope(&self) -> DiffScope {
+        match self.section {
+            Section::Staged => DiffScope::Staged,
+            Section::Conflict | Section::Unstaged | Section::Untracked => DiffScope::Unstaged,
         }
     }
 }
@@ -1662,11 +1669,14 @@ impl GitPanel {
             return;
         }
         maybe!({
-            let entry = self.entries.get(self.selected_entry?)?.status_entry()?;
+            let status_row = self.entries.get(self.selected_entry?)?.status_row()?;
+            let entry = &status_row.entry;
+            let diff_scope = status_row.diff_scope();
             let workspace = self.workspace.upgrade()?;
             let git_repo = self.active_repository.as_ref()?;
 
             if let Some(project_diff) = workspace.read(cx).active_item_as::<ProjectDiff>(cx)
+                && project_diff.read(cx).diff_scope() == diff_scope
                 && let Some(project_path) = project_diff.read(cx).active_project_path(cx)
                 && Some(&entry.repo_path)
                     == git_repo
@@ -1681,7 +1691,13 @@ impl GitPanel {
 
             self.workspace
                 .update(cx, |workspace, cx| {
-                    ProjectDiff::deploy_at(workspace, Some(entry.clone()), window, cx);
+                    ProjectDiff::deploy_at_with_scope(
+                        workspace,
+                        Some(entry.clone()),
+                        diff_scope,
+                        window,
+                        cx,
+                    );
                 })
                 .ok();
             self.focus_handle.focus(window, cx);
@@ -4300,7 +4316,7 @@ impl GitPanel {
                     entry,
                     section: Section::Conflict,
                 });
-            } else if entry.status == FileStatus::Untracked {
+            } else if entry.status == FileStatus::Untracked && !staging.has_staged() {
                 untracked_entries.push(GitStatusRow {
                     entry,
                     section: Section::Untracked,
@@ -4354,7 +4370,9 @@ impl GitPanel {
 
         if !is_tree_view {
             let sort_entries = |entries: &mut Vec<GitStatusRow>| match sort_by {
-                GitPanelSortBy::Path => entries.sort_by(|a, b| a.entry.repo_path.cmp(&b.entry.repo_path)),
+                GitPanelSortBy::Path => {
+                    entries.sort_by(|a, b| a.entry.repo_path.cmp(&b.entry.repo_path))
+                }
                 GitPanelSortBy::Name => entries.sort_by(|a, b| {
                     a.entry
                         .repo_path
@@ -4452,18 +4470,39 @@ impl GitPanel {
                 self.view_mode = GitPanelViewMode::Tree(tree_state);
             }
             GitPanelViewMode::Flat => {
-                for (section, entries) in take_section_entries!() {
-                    if entries.is_empty() {
-                        continue;
-                    }
+                if group_by_status {
+                    for (section, entries) in take_section_entries!() {
+                        if entries.is_empty() {
+                            continue;
+                        }
 
-                    if group_by_status {
                         push_entry(
                             self,
                             GitListEntry::Header(GitHeaderEntry { header: section }),
                             true,
                             None,
                         );
+
+                        for entry in entries {
+                            push_entry(self, GitListEntry::Status(entry), true, None);
+                        }
+                    }
+                } else {
+                    let mut entries = take_section_entries!()
+                        .into_iter()
+                        .flat_map(|(_, entries)| entries)
+                        .collect::<Vec<_>>();
+                    match sort_by {
+                        GitPanelSortBy::Path => {
+                            entries.sort_by(|a, b| a.entry.repo_path.cmp(&b.entry.repo_path))
+                        }
+                        GitPanelSortBy::Name => entries.sort_by(|a, b| {
+                            a.entry
+                                .repo_path
+                                .file_name()
+                                .cmp(&b.entry.repo_path.file_name())
+                                .then_with(|| a.entry.repo_path.cmp(&b.entry.repo_path))
+                        }),
                     }
 
                     for entry in entries {
@@ -5228,15 +5267,6 @@ impl GitPanel {
         }
 
         self.active_repository.as_ref()?;
-
-        let (text, action, stage, tooltip) = if !self.has_unstaged_changes()
-            && self.total_staged_count() == self.entry_count
-            && self.entry_count > 0
-        {
-            ("Unstage All", UnstageAll.boxed_clone(), false, "git reset")
-        } else {
-            ("Stage All", StageAll.boxed_clone(), true, "git add --all")
-        };
 
         let diff_stat_total = self.diff_stat_total;
 
@@ -10136,12 +10166,12 @@ mod tests {
             assert!(
                 src_descendants
                     .iter()
-                    .any(|entry| entry.repo_path == repo_path("src/main.rs"))
+                    .any(|entry| entry.entry.repo_path == repo_path("src/main.rs"))
             );
             assert!(
                 src_descendants
                     .iter()
-                    .any(|entry| entry.repo_path == repo_path("src/utils.rs"))
+                    .any(|entry| entry.entry.repo_path == repo_path("src/utils.rs"))
             );
         });
     }

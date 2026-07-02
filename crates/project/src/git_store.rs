@@ -979,20 +979,38 @@ impl GitStore {
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<BufferDiff>>> {
+        let task = self.open_staged_diff_internal(buffer, cx);
+        cx.background_spawn(async move { task.await.map(|(_, diff)| diff) })
+    }
+
+    pub fn open_staged_diff_buffer(
+        &mut self,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(Entity<Buffer>, Entity<BufferDiff>)>> {
+        self.open_staged_diff_internal(buffer, cx)
+    }
+
+    fn open_staged_diff_internal(
+        &mut self,
+        buffer: Entity<Buffer>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(Entity<Buffer>, Entity<BufferDiff>)>> {
         let buffer_id = buffer.read(cx).remote_id();
 
         if let Some(diff_state) = self.diffs.get(&buffer_id)
-            && let Some(staged_diff) = diff_state.read(cx).staged_diff()
+            && let Some((staged_diff, staged_buffer)) =
+                diff_state.read(cx).staged_diff_with_buffer()
         {
             if let Some(task) =
                 diff_state.update(cx, |diff_state, _| diff_state.wait_for_recalculation())
             {
                 return cx.background_executor().spawn(async move {
                     task.await;
-                    Ok(staged_diff)
+                    Ok((staged_buffer, staged_diff))
                 });
             }
-            return Task::ready(Ok(staged_diff));
+            return Task::ready(Ok((staged_buffer, staged_diff)));
         }
 
         let Some((repo, repo_path)) =
@@ -1018,7 +1036,16 @@ impl GitStore {
             })
             .clone();
 
-        cx.background_spawn(async move { task.await.map_err(|e| anyhow!("{e}")) })
+        cx.spawn(async move |this, cx| {
+            let diff = task.await.map_err(|e| anyhow!("{e}"))?;
+            let buffer = this.update(cx, |this, cx| {
+                this.diffs
+                    .get(&buffer_id)
+                    .and_then(|diff_state| diff_state.read(cx).staged_buffer())
+                    .context("missing staged buffer")
+            })??;
+            Ok((buffer, diff))
+        })
     }
 
     pub fn open_diff_since(
@@ -1204,6 +1231,7 @@ impl GitStore {
             let buffer_id = buffer.remote_id();
             let language = buffer.language().cloned();
             let language_registry = buffer.language_registry();
+            let file = buffer.file().cloned();
             let text_snapshot = buffer.text_snapshot();
             this.loading_diffs.remove(&(buffer_id, kind));
 
@@ -1243,6 +1271,9 @@ impl GitStore {
                                 )
                             });
                         index_text_buffer.update(cx, |index_text_buffer, cx| {
+                            if let Some(file) = file.clone() {
+                                index_text_buffer.file_updated(file, cx);
+                            }
                             if let Some(language_registry) = language_registry.clone() {
                                 index_text_buffer.set_language_registry(language_registry);
                             }
@@ -4094,6 +4125,16 @@ impl BufferGitState {
 
     fn staged_diff(&self) -> Option<Entity<BufferDiff>> {
         self.staged_diff.as_ref().and_then(|(set, _)| set.upgrade())
+    }
+
+    fn staged_buffer(&self) -> Option<Entity<Buffer>> {
+        self.staged_diff.as_ref().map(|(_, buffer)| buffer.clone())
+    }
+
+    fn staged_diff_with_buffer(&self) -> Option<(Entity<BufferDiff>, Entity<Buffer>)> {
+        self.staged_diff
+            .as_ref()
+            .and_then(|(diff, buffer)| Some((diff.upgrade()?, buffer.clone())))
     }
 
     fn uncommitted_diff(&self) -> Option<Entity<BufferDiff>> {
