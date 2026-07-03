@@ -29,7 +29,7 @@ use multi_buffer::{MultiBuffer, PathKey};
 use project::{
     ConflictSet, Project, ProjectPath,
     git_store::{
-        Repository,
+        Repository, RepositoryId,
         branch_diff::{self, BranchDiffEvent, DiffBase, DiffScope},
     },
 };
@@ -78,6 +78,12 @@ struct BufferSubscriptions {
     _conflict_set_subscription: Subscription,
 }
 
+#[derive(Clone)]
+struct ProjectDiffSingleFile {
+    repository_id: RepositoryId,
+    repo_path: RepoPath,
+}
+
 pub struct ProjectDiff {
     project: Entity<Project>,
     multibuffer: Entity<MultiBuffer>,
@@ -88,6 +94,7 @@ pub struct ProjectDiff {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     pending_scroll: Option<PathKey>,
+    single_file: Option<ProjectDiffSingleFile>,
     review_comment_count: usize,
     _task: Task<Result<()>>,
     _subscription: Subscription,
@@ -397,11 +404,13 @@ impl ProjectDiff {
             }
         }
 
-        if let Some(entry) = entry {
-            project_diff.update(cx, |project_diff, cx| {
-                project_diff.move_to_entry(entry, window, cx);
-            })
-        }
+        project_diff.update(cx, |project_diff, cx| {
+            if let Some(entry) = entry {
+                project_diff.show_single_file(entry, window, cx);
+            } else {
+                project_diff.show_all_files(window, cx);
+            }
+        });
     }
 
     pub fn deploy_at_project_path(
@@ -411,9 +420,10 @@ impl ProjectDiff {
         cx: &mut Context<Workspace>,
     ) {
         telemetry::event!("Git Diff Opened", source = "Agent Panel");
-        let existing = workspace
-            .items_of_type::<Self>(cx)
-            .find(|item| matches!(item.read(cx).diff_base(cx), DiffBase::Head));
+        let existing = workspace.items_of_type::<Self>(cx).find(|item| {
+            let item = item.read(cx);
+            matches!(item.diff_base(cx), DiffBase::Head) && item.diff_scope == DiffScope::Uncommitted
+        });
         let project_diff = if let Some(existing) = existing {
             workspace.activate_item(&existing, true, true, window, cx);
             existing
@@ -660,6 +670,7 @@ impl ProjectDiff {
             multibuffer,
             buffer_subscriptions: Default::default(),
             pending_scroll: None,
+            single_file: None,
             review_comment_count: 0,
             _task: task,
             _subscription: Subscription::join(
@@ -675,6 +686,30 @@ impl ProjectDiff {
 
     pub fn diff_scope(&self) -> DiffScope {
         self.diff_scope
+    }
+
+    pub fn show_single_file(
+        &mut self,
+        entry: GitStatusEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.branch_diff.read(cx).repo() else {
+            return;
+        };
+        self.single_file = Some(ProjectDiffSingleFile {
+            repository_id: repository.read(cx).id,
+            repo_path: entry.repo_path.clone(),
+        });
+
+        self._task = cx.spawn_in(window, async move |this, cx| Self::refresh(this, cx).await);
+        self.move_to_entry(entry, window, cx);
+    }
+
+    pub fn show_all_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.single_file.take().is_some() {
+            self._task = cx.spawn_in(window, async move |this, cx| Self::refresh(this, cx).await);
+        }
     }
 
     pub fn move_to_entry(
@@ -712,6 +747,9 @@ impl ProjectDiff {
             .status_for_path(&repo_path)
             .map(|entry| entry.status)
             .unwrap_or(FileStatus::Untracked);
+        if self.single_file.take().is_some() {
+            self._task = cx.spawn_in(window, async move |this, cx| Self::refresh(this, cx).await);
+        }
         let path_key = project_diff_path_key(&git_repo.read(cx), &repo_path, status, cx);
         self.move_to_path(path_key, window, cx)
     }
@@ -1035,6 +1073,7 @@ impl ProjectDiff {
                 let load_buffers = branch_diff.load_buffers_for_scope(this.diff_scope, cx);
                 (branch_diff.repo().cloned(), load_buffers)
             });
+            let single_file = this.single_file.clone();
             let mut previous_paths = this
                 .multibuffer
                 .read(cx)
@@ -1046,7 +1085,14 @@ impl ProjectDiff {
             let mut entries = BTreeMap::new();
             if let Some(repo) = repo {
                 let repo = repo.read(cx);
+                let single_file = single_file.filter(|single_file| single_file.repository_id == repo.id);
                 for diff_buffer in buffers_to_load {
+                    if single_file
+                        .as_ref()
+                        .is_some_and(|single_file| single_file.repo_path != diff_buffer.repo_path)
+                    {
+                        continue;
+                    }
                     let path_key = project_diff_path_key(
                         &repo,
                         &diff_buffer.repo_path,
