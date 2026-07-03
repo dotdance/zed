@@ -1142,6 +1142,25 @@ impl GitPanel {
         self.entries_indices.get(key).copied()
     }
 
+    fn entry_by_path_for_diff_scope(&self, path: &RepoPath, diff_scope: DiffScope) -> Option<usize> {
+        let sections = match diff_scope {
+            DiffScope::Staged => &[Section::Staged][..],
+            DiffScope::Unstaged => &[Section::Unstaged, Section::Untracked, Section::Conflict],
+            DiffScope::Uncommitted => &[
+                Section::Unstaged,
+                Section::Staged,
+                Section::Untracked,
+                Section::Conflict,
+            ],
+        };
+        sections.iter().find_map(|section| {
+            self.entry_by_key(&GitEntryKey {
+                repo_path: path.clone(),
+                section: *section,
+            })
+        })
+    }
+
     pub fn select_entry_by_path(
         &mut self,
         path: ProjectPath,
@@ -1585,10 +1604,13 @@ impl GitPanel {
             let workspace = self.workspace.upgrade()?;
 
             if let Some(project_diff) = workspace.read(cx).item_of_type::<ProjectDiff>(cx) {
-                let entry = self.entries.get(self.selected_entry?)?.status_entry()?;
+                let status_row = self.entries.get(self.selected_entry?)?.status_row()?;
+                let entry = &status_row.entry;
 
                 project_diff.update(cx, |project_diff, cx| {
-                    project_diff.move_to_entry(entry.clone(), window, cx);
+                    if project_diff.diff_scope() == status_row.diff_scope() {
+                        project_diff.show_single_file(entry.clone(), window, cx);
+                    }
                 });
             }
 
@@ -2527,7 +2549,7 @@ impl GitPanel {
         let Some(status_row) = selected_entry.status_row() else {
             return;
         };
-        if status_row.section != Section::Staged {
+        if status_row.entry.staging != StageStatus::Staged {
             self.change_file_stage(true, vec![status_row.entry.clone()], cx);
         }
     }
@@ -2544,7 +2566,7 @@ impl GitPanel {
         let Some(status_row) = selected_entry.status_row() else {
             return;
         };
-        if status_row.section == Section::Staged || status_row.section == Section::Conflict {
+        if status_row.entry.staging != StageStatus::Unstaged {
             self.change_file_stage(false, vec![status_row.entry.clone()], cx);
         }
     }
@@ -6403,7 +6425,17 @@ impl GitPanel {
         let repo = self.active_repository.as_ref()?.read(cx);
         let project_path = (file.worktree_id(cx), file.path().clone()).into();
         let repo_path = repo.project_path_to_repo_path(&project_path, cx)?;
-        let ix = self.entry_by_path(&repo_path)?;
+        let diff_scope = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item_as::<ProjectDiff>(cx)
+                    .map(|project_diff| project_diff.read(cx).diff_scope())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(DiffScope::Uncommitted);
+        let ix = self.entry_by_path_for_diff_scope(&repo_path, diff_scope)?;
         let entry = self.entries.get(ix)?;
 
         let is_staging_or_staged = repo
