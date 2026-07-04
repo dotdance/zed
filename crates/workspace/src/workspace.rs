@@ -4814,12 +4814,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        self.split_abs_path_preview(abs_path, visible, None, window, cx)
+    }
+
+    pub fn split_abs_path_preview(
+        &mut self,
+        abs_path: PathBuf,
+        visible: bool,
+        split_direction: Option<SplitDirection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
         let project_path_task =
             Workspace::project_path_for_path(self.project.clone(), &abs_path, visible, cx);
         cx.spawn_in(window, async move |this, cx| {
             let (_, path) = project_path_task.await?;
-            this.update_in(cx, |this, window, cx| this.split_path(path, window, cx))?
-                .await
+            this.update_in(cx, |this, window, cx| {
+                this.split_path_preview(path, false, split_direction, window, cx)
+            })?
+            .await
         })
     }
 

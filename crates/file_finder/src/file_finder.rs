@@ -9,6 +9,7 @@ use client::ChannelId;
 use collections::HashMap;
 use editor::Editor;
 use file_icons::FileIcons;
+use fs::Fs;
 use fuzzy::{StringMatch, StringMatchCandidate};
 use fuzzy_nucleo::{PathMatch, PathMatchCandidate};
 use gpui::{
@@ -107,6 +108,7 @@ impl FileFinder {
     ) -> Task<()> {
         let project = workspace.project().read(cx);
         let fs = project.fs();
+        let local_fs = workspace.app_state().fs.clone();
 
         let currently_opened_path = workspace.active_item(cx).and_then(|item| {
             let project_path = item.project_path(cx)?;
@@ -139,8 +141,14 @@ impl FileFinder {
                 }
             })
             .collect::<Vec<_>>();
+        let external_history_task = if project.is_local() {
+            cx.background_spawn(load_external_file_history(local_fs.clone()))
+        } else {
+            Task::ready(ExternalFileHistory::default())
+        };
         cx.spawn_in(window, async move |workspace, cx| {
             let history_items = join_all(history_items).await.into_iter().flatten();
+            let external_history = external_history_task.await;
 
             workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -153,6 +161,8 @@ impl FileFinder {
                             project,
                             currently_opened_path,
                             history_items.collect(),
+                            external_history,
+                            local_fs,
                             separate_history,
                             window,
                             cx,
@@ -276,24 +286,82 @@ impl FileFinder {
     ) {
         self.picker.update(cx, |picker, cx| {
             let delegate = &mut picker.delegate;
+            if delegate.matches.matches.is_empty() {
+                let query = parse_file_search_query(&delegate.current_raw_query);
+                if let Some(abs_path) = expand_external_path_query(query.path_query()) {
+                    delegate.confirm_external_path_fallback(
+                        query,
+                        abs_path,
+                        Some(split_direction),
+                        window,
+                        cx,
+                    );
+                }
+                return;
+            }
             if let Some(workspace) = delegate.workspace.upgrade()
                 && let Some(m) = delegate.matches.get(delegate.selected_index())
             {
-                let path = match m {
-                    Match::History { path, .. } => {
+                let open_task = match m {
+                    Match::History { path, .. } => workspace.update(cx, |workspace, cx| {
                         let worktree_id = path.project.worktree_id;
-                        ProjectPath {
-                            worktree_id,
-                            path: Arc::clone(&path.project.path),
+                        if workspace
+                            .project()
+                            .read(cx)
+                            .worktree_for_id(worktree_id, cx)
+                            .is_some()
+                        {
+                            workspace.split_path_preview(
+                                ProjectPath {
+                                    worktree_id,
+                                    path: Arc::clone(&path.project.path),
+                                },
+                                false,
+                                Some(split_direction),
+                                window,
+                                cx,
+                            )
+                        } else {
+                            workspace.split_abs_path_preview(
+                                path.absolute.clone(),
+                                false,
+                                Some(split_direction),
+                                window,
+                                cx,
+                            )
                         }
+                    }),
+                    Match::Search(m) => workspace.update(cx, |workspace, cx| {
+                        workspace.split_path_preview(
+                            project_path_for_search_match(&delegate.project, &m.0, cx),
+                            false,
+                            Some(split_direction),
+                            window,
+                            cx,
+                        )
+                    }),
+                    Match::ExternalHistory { abs_path, .. } | Match::ExternalPath { abs_path, .. } => {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.split_abs_path_preview(
+                                abs_path.clone(),
+                                false,
+                                Some(split_direction),
+                                window,
+                                cx,
+                            )
+                        })
                     }
-                    Match::Search(m) => project_path_for_search_match(&delegate.project, &m.0, cx),
-                    Match::CreateNew(p) => p.clone(),
+                    Match::CreateNew(p) => workspace.update(cx, |workspace, cx| {
+                        workspace.split_path_preview(
+                            p.clone(),
+                            false,
+                            Some(split_direction),
+                            window,
+                            cx,
+                        )
+                    }),
                     Match::Channel { .. } => return,
                 };
-                let open_task = workspace.update(cx, move |workspace, cx| {
-                    workspace.split_path_preview(path, false, Some(split_direction), window, cx)
-                });
                 open_task.detach_and_log_err(cx);
             }
         })
@@ -366,7 +434,10 @@ pub struct FileFinderDelegate {
     cancel_flag: Arc<AtomicBool>,
     search_in_flight: Arc<AtomicBool>,
     history_items: Vec<FoundPath>,
+    external_history: ExternalFileHistory,
+    external_history_fs: Arc<dyn Fs>,
     separate_history: bool,
+    current_raw_query: String,
     first_update: bool,
     focus_handle: FocusHandle,
     include_ignored: Option<bool>,
@@ -419,6 +490,14 @@ enum Match {
         panel_match: Option<ProjectPanelOrdMatch>,
     },
     Search(ProjectPanelOrdMatch),
+    ExternalHistory {
+        abs_path: PathBuf,
+        string_match: StringMatch,
+    },
+    ExternalPath {
+        abs_path: PathBuf,
+        string_match: StringMatch,
+    },
     Channel {
         channel_id: ChannelId,
         channel_name: SharedString,
@@ -432,7 +511,10 @@ impl Match {
         match self {
             Match::History { path, .. } => Some(&path.project.path),
             Match::Search(panel_match) => Some(&panel_match.0.path),
-            Match::Channel { .. } | Match::CreateNew(_) => None,
+            Match::ExternalHistory { .. }
+            | Match::ExternalPath { .. }
+            | Match::Channel { .. }
+            | Match::CreateNew(_) => None,
         }
     }
 
@@ -446,6 +528,9 @@ impl Match {
                     .read(cx)
                     .absolutize(&path_match.path),
             ),
+            Match::ExternalHistory { abs_path, .. } | Match::ExternalPath { abs_path, .. } => {
+                Some(abs_path.clone())
+            }
             Match::Channel { .. } | Match::CreateNew(_) => None,
         }
     }
@@ -454,7 +539,10 @@ impl Match {
         match self {
             Match::History { panel_match, .. } => panel_match.as_ref(),
             Match::Search(panel_match) => Some(panel_match),
-            Match::Channel { .. } | Match::CreateNew(_) => None,
+            Match::ExternalHistory { .. }
+            | Match::ExternalPath { .. }
+            | Match::Channel { .. }
+            | Match::CreateNew(_) => None,
         }
     }
 }
@@ -583,6 +671,20 @@ impl Matches {
             _ => {}
         }
 
+        match (a, b) {
+            (Match::ExternalPath { .. }, Match::ExternalPath { .. }) => {}
+            (Match::ExternalPath { .. }, _) => return cmp::Ordering::Greater,
+            (_, Match::ExternalPath { .. }) => return cmp::Ordering::Less,
+            _ => {}
+        }
+
+        match (a, b) {
+            (Match::ExternalHistory { .. }, Match::ExternalHistory { .. }) => {}
+            (Match::ExternalHistory { .. }, _) => return cmp::Ordering::Less,
+            (_, Match::ExternalHistory { .. }) => return cmp::Ordering::Greater,
+            _ => {}
+        }
+
         match (&a, &b) {
             // bubble currently opened files to the top
             (Match::History { path, .. }, _) if Some(path) == currently_opened => {
@@ -621,6 +723,8 @@ impl Matches {
         match m {
             Match::History { panel_match, .. } => panel_match.as_ref().map_or(0.0, |pm| pm.0.score),
             Match::Search(pm) => pm.0.score,
+            Match::ExternalHistory { string_match, .. }
+            | Match::ExternalPath { string_match, .. } => string_match.score,
             Match::Channel { string_match, .. } => string_match.score,
             Match::CreateNew(_) => 0.0,
         }
@@ -788,6 +892,45 @@ impl FoundPath {
     }
 }
 
+const MAX_EXTERNAL_FILE_HISTORY_ITEMS: usize = 20;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct ExternalFileHistory {
+    paths: Vec<PathBuf>,
+}
+
+impl ExternalFileHistory {
+    fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    fn record(&mut self, path: PathBuf) {
+        self.paths.retain(|existing_path| existing_path != &path);
+        self.paths.insert(0, path);
+        self.paths.truncate(MAX_EXTERNAL_FILE_HISTORY_ITEMS);
+    }
+}
+
+async fn load_external_file_history(fs: Arc<dyn Fs>) -> ExternalFileHistory {
+    let history_path = paths::data_dir().join("file-finder-external-history.json");
+
+    match fs.load(&history_path).await {
+        Ok(content) => serde_json::from_slice(content.as_bytes()).unwrap_or_default(),
+        Err(_) => ExternalFileHistory::default(),
+    }
+}
+
+async fn save_external_file_history(
+    fs: Arc<dyn Fs>,
+    history: ExternalFileHistory,
+) -> anyhow::Result<()> {
+    let history_path = paths::data_dir().join("file-finder-external-history.json");
+    let content = serde_json::to_string(&history)?;
+    fs.save(&history_path, &content.as_str().into(), Default::default())
+        .await?;
+    Ok(())
+}
+
 const MAX_RECENT_SELECTIONS: usize = 20;
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
@@ -858,6 +1001,20 @@ fn parse_file_search_query(raw_query: &str) -> FileSearchQuery {
     }
 }
 
+fn is_external_path_query(query: &str) -> bool {
+    Path::new(query).is_absolute() || query.starts_with("~/")
+}
+
+fn expand_external_path_query(query: &str) -> Option<PathBuf> {
+    if let Some(rest) = query.strip_prefix("~/") {
+        Some(util::paths::home_dir().join(rest))
+    } else if Path::new(query).is_absolute() {
+        Some(PathBuf::from(query))
+    } else {
+        None
+    }
+}
+
 fn parse_line_range_query(raw_query: &str) -> Option<(&str, u32, Option<u32>)> {
     let (path_query, line_range) = raw_query.rsplit_once(':')?;
     if path_query.is_empty() {
@@ -906,6 +1063,8 @@ impl FileFinderDelegate {
         project: Entity<Project>,
         currently_opened_path: Option<FoundPath>,
         history_items: Vec<FoundPath>,
+        external_history: ExternalFileHistory,
+        external_history_fs: Arc<dyn Fs>,
         separate_history: bool,
         window: &mut Window,
         cx: &mut Context<FileFinder>,
@@ -932,7 +1091,10 @@ impl FileFinderDelegate {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             search_in_flight: Arc::new(AtomicBool::new(false)),
             history_items,
+            external_history,
+            external_history_fs,
             separate_history,
+            current_raw_query: String::new(),
             first_update: true,
             focus_handle: cx.focus_handle(),
             include_ignored: FileFinderSettings::get_global(cx).include_ignored,
@@ -988,15 +1150,18 @@ impl FileFinderDelegate {
                 }
             })
             .collect::<Vec<_>>();
+        let fs = self.external_history_fs.clone();
+        let external_history_paths = self.external_history.paths().to_vec();
 
         let search_id = util::post_inc(&mut self.search_count);
         self.cancel_flag.store(true, atomic::Ordering::Release);
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = self.cancel_flag.clone();
+        let path_query = query.path_query().to_string();
         cx.spawn_in(window, async move |picker, cx| {
             let matches = fuzzy_nucleo::match_path_sets(
                 candidate_sets.as_slice(),
-                query.path_query(),
+                &path_query,
                 &relative_to,
                 fuzzy_nucleo::Case::Ignore,
                 100,
@@ -1005,13 +1170,59 @@ impl FileFinderDelegate {
             )
             .await
             .into_iter()
-            .map(ProjectPanelOrdMatch);
+            .map(ProjectPanelOrdMatch)
+            .collect::<Vec<_>>();
+
+            let mut external_paths = Vec::new();
+            for path in external_history_paths {
+                if fs.is_file(&path).await {
+                    external_paths.push(path);
+                }
+            }
+            let external_candidates = external_paths
+                .iter()
+                .enumerate()
+                .map(|(id, path)| {
+                    let candidate_string = path
+                        .file_name()
+                        .and_then(|file_name| file_name.to_str())
+                        .map(|file_name| format!("{file_name} {}", path.display()))
+                        .unwrap_or_else(|| path.display().to_string());
+                    StringMatchCandidate::new(id, &candidate_string)
+                })
+                .collect::<Vec<_>>();
+            let external_matches = fuzzy::match_strings(
+                &external_candidates,
+                &path_query,
+                false,
+                true,
+                100,
+                &cancel_flag,
+                cx.background_executor().clone(),
+            )
+            .await
+            .into_iter()
+            .filter_map(|string_match| {
+                external_paths
+                    .get(string_match.candidate_id)
+                    .cloned()
+                    .map(|abs_path| Match::ExternalHistory {
+                        abs_path,
+                        string_match,
+                    })
+            })
+            .collect::<Vec<_>>();
             let did_cancel = cancel_flag.load(atomic::Ordering::Acquire);
             picker
                 .update(cx, |picker, cx| {
-                    picker
-                        .delegate
-                        .set_search_matches(search_id, did_cancel, query, matches, cx)
+                    picker.delegate.set_search_matches(
+                        search_id,
+                        did_cancel,
+                        query,
+                        matches,
+                        external_matches,
+                        cx,
+                    )
                 })
                 .log_err();
         })
@@ -1023,6 +1234,7 @@ impl FileFinderDelegate {
         did_cancel: bool,
         query: FileSearchQuery,
         matches: impl IntoIterator<Item = ProjectPanelOrdMatch>,
+        external_matches: impl IntoIterator<Item = Match>,
         cx: &mut Context<Picker<Self>>,
     ) {
         if search_id >= self.latest_search_id {
@@ -1051,6 +1263,8 @@ impl FileFinderDelegate {
                 extend_old_matches,
                 path_style,
             );
+
+            let mut external_matches = external_matches.into_iter().collect::<Vec<_>>();
 
             // Add channel matches
             if let Some(channel_store) = &self.channel_store {
@@ -1114,6 +1328,17 @@ impl FileFinderDelegate {
                 }
             }
 
+            external_matches.sort_by(|a, b| {
+                Matches::cmp_matches(
+                    self.separate_history,
+                    self.currently_opened_path.as_ref(),
+                    a,
+                    b,
+                )
+                .reverse()
+            });
+            self.matches.matches.extend(external_matches);
+
             let query_path = query.raw_query.as_str();
             if let Ok(mut query_path) = RelPath::new(Path::new(query_path), path_style) {
                 let available_worktree = self
@@ -1149,6 +1374,7 @@ impl FileFinderDelegate {
                 if let Some(worktree) = expect_worktree {
                     let worktree = worktree.read(cx);
                     if worktree.entry_for_path(&query_path).is_none()
+                        && !is_external_path_query(&query.raw_query)
                         && !query.raw_query.ends_with("/")
                         && !(path_style.is_windows() && query.raw_query.ends_with("\\"))
                     {
@@ -1228,7 +1454,22 @@ impl FileFinderDelegate {
                         )
                     }
                 }
-                Match::Search(path_match) => self.labels_for_path_match(&path_match.0, path_style),
+                Match::Search(path_match) => {
+                    if path_match.0.path.as_unix_str().is_empty()
+                        && let Some(worktree) = self.project.read(cx).worktree_for_id(
+                            WorktreeId::from_usize(path_match.0.worktree_id),
+                            cx,
+                        )
+                    {
+                        let abs_path = worktree.read(cx).absolutize(&path_match.0.path);
+                        labels_for_abs_path(&abs_path)
+                    } else {
+                        self.labels_for_path_match(&path_match.0, path_style)
+                    }
+                }
+                Match::ExternalHistory { abs_path, .. } | Match::ExternalPath { abs_path, .. } => {
+                    labels_for_abs_path(abs_path)
+                },
                 Match::Channel {
                     channel_name,
                     string_match,
@@ -1383,42 +1624,62 @@ impl FileFinderDelegate {
                 return false;
             };
 
-            let query_path = Path::new(query.path_query());
+            let Some(abs_path) = expand_external_path_query(query.path_query()) else {
+                return false;
+            };
+            let fs = picker
+                .read_with(cx, |picker, _| picker.delegate.external_history_fs.clone())
+                .log_err();
+            let Some(fs) = fs else {
+                return false;
+            };
+            if !fs.is_file(&abs_path).await {
+                return false;
+            }
+
             let mut path_matches = Vec::new();
-
-            let abs_file_exists = project
-                .update(cx, |this, cx| {
-                    this.resolve_abs_file_path(query.path_query(), cx)
-                })
-                .await
-                .is_some();
-
-            if abs_file_exists {
-                project.update(cx, |project, cx| {
-                    if let Some((worktree, relative_path)) = project.find_worktree(query_path, cx) {
-                        path_matches.push(ProjectPanelOrdMatch(PathMatch {
+            let mut external_matches = Vec::new();
+            project.update(cx, |project, cx| {
+                if let Some((worktree, relative_path)) = project.find_worktree(&abs_path, cx) {
+                    path_matches.push(ProjectPanelOrdMatch(PathMatch {
+                        score: 1.0,
+                        positions: Vec::new(),
+                        worktree_id: worktree.read(cx).id().to_usize(),
+                        path: relative_path,
+                        path_prefix: RelPath::empty_arc(),
+                        is_dir: false, // File finder doesn't support directories
+                        distance_to_relative_ancestor: usize::MAX,
+                    }));
+                } else {
+                    external_matches.push(Match::ExternalPath {
+                        abs_path: abs_path.clone(),
+                        string_match: StringMatch {
+                            candidate_id: 0,
                             score: 1.0,
                             positions: Vec::new(),
-                            worktree_id: worktree.read(cx).id().to_usize(),
-                            path: relative_path,
-                            path_prefix: RelPath::empty_arc(),
-                            is_dir: false, // File finder doesn't support directories
-                            distance_to_relative_ancestor: usize::MAX,
-                        }));
-                    }
-                });
-            }
+                            string: abs_path.display().to_string(),
+                        },
+                    });
+                }
+            });
 
             picker
                 .update_in(cx, |picker, _, cx| {
                     let picker_delegate = &mut picker.delegate;
                     let search_id = util::post_inc(&mut picker_delegate.search_count);
-                    picker_delegate.set_search_matches(search_id, false, query, path_matches, cx);
+                    picker_delegate.set_search_matches(
+                        search_id,
+                        false,
+                        query,
+                        path_matches,
+                        external_matches,
+                        cx,
+                    );
 
                     anyhow::Ok(())
                 })
                 .log_err();
-            abs_file_exists
+            true
         })
     }
 
@@ -1549,18 +1810,41 @@ impl FileFinderDelegate {
                         project_path_for_search_match(workspace.project(), &path_match.0, cx);
                     split_or_open(workspace, project_path, window, cx)
                 }
+                Match::ExternalHistory { abs_path, .. } | Match::ExternalPath { abs_path, .. } => {
+                    if secondary {
+                        workspace.split_abs_path_preview(abs_path.clone(), false, None, window, cx)
+                    } else {
+                        workspace.open_abs_path(
+                            abs_path.clone(),
+                            OpenOptions {
+                                visible: Some(OpenVisible::None),
+                                ..OpenOptions::default()
+                            },
+                            window,
+                            cx,
+                        )
+                    }
+                }
                 Match::Channel { .. } => unreachable!("handled above"),
             }
         });
 
         let selection_query = self.latest_search_query.clone();
+        let external_history_path = match &m {
+            Match::ExternalHistory { abs_path, .. } | Match::ExternalPath { abs_path, .. } => {
+                Some(abs_path.clone())
+            }
+            _ => None,
+        };
+        let external_history = self.external_history.clone();
+        let external_history_fs = self.external_history_fs.clone();
         let finder = self.file_finder.clone();
         let workspace = self.workspace.clone();
 
-        cx.spawn_in(window, async move |_, mut cx| {
+        cx.spawn_in(window, async move |picker, mut cx| {
             let item = open_task
                 .await
-                .notify_workspace_async_err(workspace, &mut cx)?;
+                .notify_workspace_async_err(workspace.clone(), &mut cx)?;
             if let Some(active_editor) = item.downcast::<Editor>() {
                 active_editor
                     .downgrade()
@@ -1581,12 +1865,142 @@ impl FileFinderDelegate {
                     })
                     .log_err();
             }
+            if let Some(abs_path) = external_history_path {
+                let mut history = external_history;
+                history.record(abs_path);
+                if let Some(()) = picker
+                    .update(cx, |picker, _| {
+                        picker.delegate.external_history = history.clone();
+                    })
+                    .ok()
+                {
+                    save_external_file_history(external_history_fs, history)
+                        .await
+                        .notify_workspace_async_err(workspace, &mut cx);
+                }
+            }
             if dismiss_after_open {
                 finder.update(cx, |_, cx| cx.emit(DismissEvent)).ok()?;
             }
             Some(())
         })
         .detach();
+    }
+
+    fn confirm_external_path_fallback(
+        &mut self,
+        query: FileSearchQuery,
+        abs_path: PathBuf,
+        split_direction: Option<SplitDirection>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        if !self.project.read(cx).is_local()
+            || self.search_in_flight.load(atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let fs = self.external_history_fs.clone();
+        let project = self.project.clone();
+        let history = self.external_history.clone();
+        let workspace_handle = self.workspace.clone();
+
+        cx.spawn_in(window, async move |picker, mut cx| {
+            if !fs.is_file(&abs_path).await {
+                return anyhow::Ok(());
+            }
+
+            if project.read_with(cx, |project, cx| {
+                project.project_path_for_absolute_path(&abs_path, cx).is_some()
+            }) {
+                return anyhow::Ok(());
+            }
+
+            let should_continue = picker.read_with(cx, |picker, _| {
+                if picker
+                    .delegate
+                    .search_in_flight
+                    .load(atomic::Ordering::Acquire)
+                {
+                    return false;
+                }
+
+                let current_query = parse_file_search_query(&picker.delegate.current_raw_query);
+                if expand_external_path_query(current_query.path_query()).as_ref() != Some(&abs_path) {
+                    return false;
+                }
+
+                !picker.delegate.matches.matches.iter().any(|match_item| {
+                    !matches!(match_item, Match::ExternalHistory { .. } | Match::CreateNew(_))
+                })
+            })?;
+            if !should_continue {
+                return anyhow::Ok(());
+            }
+
+            let open_task = workspace.update_in(cx, |workspace, window, cx| {
+                if let Some(split_direction) = split_direction {
+                    workspace.split_abs_path_preview(
+                        abs_path.clone(),
+                        false,
+                        Some(split_direction),
+                        window,
+                        cx,
+                    )
+                } else {
+                    workspace.open_abs_path(
+                        abs_path.clone(),
+                        OpenOptions {
+                            visible: Some(OpenVisible::None),
+                            ..OpenOptions::default()
+                        },
+                        window,
+                        cx,
+                    )
+                }
+            })?;
+
+            let item = match open_task
+                .await
+                .notify_workspace_async_err(workspace_handle.clone(), &mut cx)
+            {
+                Some(item) => item,
+                None => return anyhow::Ok(()),
+            };
+
+            if let Some(active_editor) = item.downcast::<Editor>() {
+                active_editor
+                    .downgrade()
+                    .update_in(cx, |editor, window, cx| {
+                        let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+                            return;
+                        };
+                        let buffer_snapshot = buffer.read(cx).snapshot();
+                        let Some(selection_range) = query.selection_range(&buffer_snapshot) else {
+                            return;
+                        };
+                        editor.go_to_singleton_buffer_range(selection_range, window, cx);
+                    })
+                    .log_err();
+            }
+
+            let mut history = history;
+            history.record(abs_path.clone());
+            picker.update(cx, |picker, cx| {
+                picker.delegate.external_history = history.clone();
+                cx.emit(DismissEvent);
+            })?;
+
+            save_external_file_history(fs, history)
+                .await
+                .notify_workspace_async_err(workspace_handle, &mut cx);
+
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
     }
 
     fn confirm_without_dismiss(
@@ -1596,6 +2010,19 @@ impl FileFinderDelegate {
     ) {
         self.open_selected_file(false, false, window, cx);
     }
+}
+
+fn labels_for_abs_path(abs_path: &Path) -> (String, Vec<usize>, String, Vec<usize>) {
+    (
+        abs_path
+            .file_name()
+            .map_or(String::new(), |name| name.to_string_lossy().into_owned()),
+        Vec::new(),
+        abs_path
+            .parent()
+            .map_or(String::new(), |parent| parent.to_string_lossy().into_owned()),
+        Vec::new(),
+    )
 }
 
 fn full_path_budget(
@@ -1720,6 +2147,7 @@ impl PickerDelegate for FileFinderDelegate {
             }
             _ => raw_query,
         };
+        self.current_raw_query = raw_query.to_string();
 
         if raw_query.is_empty() {
             // if there was no query before, and we already have some (history) matches
@@ -1762,7 +2190,7 @@ impl PickerDelegate for FileFinderDelegate {
             Task::ready(())
         } else {
             let query = parse_file_search_query(raw_query);
-            let path = query.path_position.path.clone();
+            let is_external_path = expand_external_path_query(query.path_query()).is_some();
 
             let search_in_flight = self.search_in_flight.clone();
             let was_in_flight = search_in_flight.swap(true, atomic::Ordering::Relaxed);
@@ -1772,8 +2200,7 @@ impl PickerDelegate for FileFinderDelegate {
                     cx.background_executor().timer(SEARCH_DEBOUNCE).await;
                 }
                 let _ = maybe!(async move {
-                    let is_absolute_path = path.is_absolute();
-                    let did_resolve_abs_path = is_absolute_path
+                    let did_resolve_abs_path = is_external_path
                         && this
                             .update_in(cx, |this, window, cx| {
                                 this.delegate
@@ -1781,7 +2208,7 @@ impl PickerDelegate for FileFinderDelegate {
                             })?
                             .await;
 
-                    // Only check for relative paths if no absolute paths were
+                    // Only check for relative paths if no external paths were
                     // found.
                     if !did_resolve_abs_path {
                         this.update_in(cx, |this, window, cx| {
@@ -1803,7 +2230,26 @@ impl PickerDelegate for FileFinderDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<FileFinderDelegate>>,
     ) {
-        self.open_selected_file(secondary, true, window, cx);
+        let query = parse_file_search_query(&self.current_raw_query);
+        if let Some(abs_path) = expand_external_path_query(query.path_query()) {
+            let has_non_external_match = self.matches.matches.iter().any(|m| {
+                !matches!(m, Match::ExternalHistory { .. } | Match::CreateNew(_))
+            });
+            if !has_non_external_match {
+                self.confirm_external_path_fallback(
+                    query,
+                    abs_path,
+                    secondary.then_some(SplitDirection::Right),
+                    window,
+                    cx,
+                );
+                return;
+            }
+        }
+
+        if !self.matches.matches.is_empty() {
+            self.open_selected_file(secondary, true, window, cx);
+        }
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<FileFinderDelegate>>) {
@@ -1850,6 +2296,14 @@ impl PickerDelegate for FileFinderDelegate {
                 .size(IconSize::Small)
                 .into_any_element(),
             Match::Search(_) => v_flex()
+                .flex_none()
+                .size(IconSize::Small.rems())
+                .into_any_element(),
+            Match::ExternalHistory { .. } => Icon::new(IconName::HistoryRerun)
+                .color(Color::Muted)
+                .size(IconSize::Small)
+                .into_any_element(),
+            Match::ExternalPath { .. } => v_flex()
                 .flex_none()
                 .size(IconSize::Small.rems())
                 .into_any_element(),

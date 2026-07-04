@@ -8,7 +8,7 @@ use pretty_assertions::{assert_eq, assert_matches};
 use project::{FS_WATCH_LATENCY, RemoveOptions};
 use serde_json::json;
 use settings::SettingsStore;
-use util::{path, rel_path::rel_path};
+use util::{path, paths, rel_path::rel_path};
 use workspace::{
     AppState, CloseActiveItem, Item, MultiWorkspace, OpenOptions, ToggleFileFinder, Workspace,
     open_paths,
@@ -698,6 +698,37 @@ fn test_line_range_query_parsing() {
 }
 
 #[test]
+fn test_external_path_query_detection() {
+    assert!(is_external_path_query(path!("/tmp/example.rs")));
+    #[cfg(windows)]
+    assert!(is_external_path_query("C:\\Users\\me\\example.rs"));
+    assert!(is_external_path_query("~/example.rs"));
+    assert!(!is_external_path_query("example.rs"));
+    assert!(!is_external_path_query("../example.rs"));
+    assert!(!is_external_path_query("./example.rs"));
+}
+
+#[test]
+fn test_external_path_query_expands_home() {
+    let home_dir = paths::home_dir();
+
+    assert_eq!(
+        expand_external_path_query("~/example.rs"),
+        Some(home_dir.join("example.rs"))
+    );
+    assert_eq!(
+        expand_external_path_query(path!("/tmp/example.rs")),
+        Some(PathBuf::from(path!("/tmp/example.rs")))
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        expand_external_path_query("C:\\Users\\me\\example.rs"),
+        Some(PathBuf::from("C:\\Users\\me\\example.rs"))
+    );
+    assert_eq!(expand_external_path_query("example.rs"), None);
+}
+
+#[test]
 fn test_parse_search_query() {
     // Test trailing colon stripping.
     let query = parse_file_search_query("content.rs:2:");
@@ -927,6 +958,7 @@ async fn test_matching_cancellation(cx: &mut TestAppContext) {
                 ProjectPanelOrdMatch(matches[1].clone()),
                 ProjectPanelOrdMatch(matches[3].clone()),
             ],
+            Vec::new(),
             cx,
         );
 
@@ -941,6 +973,7 @@ async fn test_matching_cancellation(cx: &mut TestAppContext) {
                 ProjectPanelOrdMatch(matches[2].clone()),
                 ProjectPanelOrdMatch(matches[3].clone()),
             ],
+            Vec::new(),
             cx,
         );
 
@@ -1945,6 +1978,539 @@ async fn test_query_history(cx: &mut gpui::TestAppContext) {
         ],
         "Should show 1st, 2nd and 3rd opened items in the history when opening the 3rd item again. \
     2nd item, as the last opened, 3rd item should go next as it was opened right before."
+    );
+}
+
+#[gpui::test]
+async fn test_external_file_history_matches_partial_filename(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/root"),
+            json!({
+                "remembered_project.rs": "",
+            }),
+        )
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({
+                "remembered_file.rs": "",
+            }),
+        )
+        .await;
+
+    save_external_file_history(
+        app_state.fs.clone(),
+        ExternalFileHistory {
+            paths: vec![PathBuf::from(path!("/external/remembered_file.rs"))],
+        },
+    )
+    .await
+    .unwrap();
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, "remembered");
+    cx.run_until_parked();
+
+    picker.update(cx, |picker, _| {
+        let matches = &picker.delegate.matches.matches;
+        assert_matches!(
+            matches.as_slice(),
+            [
+                Match::Search(_),
+                Match::ExternalHistory { abs_path, .. },
+                Match::CreateNew(_)
+            ] if abs_path == &PathBuf::from(path!("/external/remembered_file.rs"))
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_external_file_history_confirm_opens_file(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "project.rs": "" }))
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({ "remembered_file.rs": "external" }),
+        )
+        .await;
+
+    save_external_file_history(
+        app_state.fs.clone(),
+        ExternalFileHistory {
+            paths: vec![PathBuf::from(path!("/external/remembered_file.rs"))],
+        },
+    )
+    .await
+    .unwrap();
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, "remembered");
+    cx.run_until_parked();
+    picker.update_in(cx, |picker, window, cx| {
+        picker.delegate.set_selected_index(1, window, cx);
+    });
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
+        assert_eq!(active_editor.read(cx).title(cx), "remembered_file.rs");
+    });
+}
+
+#[gpui::test]
+async fn test_external_file_history_filters_missing_files(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "project.rs": "" }))
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({ "remembered_existing.rs": "external" }),
+        )
+        .await;
+
+    save_external_file_history(
+        app_state.fs.clone(),
+        ExternalFileHistory {
+            paths: vec![
+                PathBuf::from(path!("/external/remembered_missing.rs")),
+                PathBuf::from(path!("/external/remembered_existing.rs")),
+            ],
+        },
+    )
+    .await
+    .unwrap();
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, "remembered");
+    cx.run_until_parked();
+
+    picker.update(cx, |picker, _| {
+        let external_paths = picker
+            .delegate
+            .matches
+            .matches
+            .iter()
+            .filter_map(|match_item| match match_item {
+                Match::ExternalHistory { abs_path, .. } => Some(abs_path.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            external_paths,
+            vec![PathBuf::from(path!("/external/remembered_existing.rs"))]
+        );
+        assert!(!picker.delegate.matches.matches.iter().any(|match_item| {
+            matches!(
+                match_item,
+                Match::ExternalHistory { abs_path, .. }
+                    if abs_path == &PathBuf::from(path!("/external/remembered_missing.rs"))
+            )
+        }));
+    });
+}
+
+#[gpui::test]
+async fn test_absolute_external_path_fallback_ignores_external_history_matches(
+    cx: &mut TestAppContext,
+) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "project.rs": "" }))
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({
+                "old_target.rs": "old",
+                "target.rs": "target",
+            }),
+        )
+        .await;
+
+    save_external_file_history(
+        app_state.fs.clone(),
+        ExternalFileHistory {
+            paths: vec![PathBuf::from(path!("/external/old_target.rs"))],
+        },
+    )
+    .await
+    .expect("saving external file history");
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    picker
+        .update_in(cx, |picker, window, cx| {
+            picker
+                .delegate
+                .update_matches(path!("/external/target.rs").to_string(), window, cx)
+        })
+        .await;
+    cx.run_until_parked();
+
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let Some(active_editor) = workspace.read(cx).active_item_as::<Editor>(cx) else {
+            panic!("expected active editor");
+        };
+        assert_eq!(active_editor.read(cx).title(cx), "target.rs");
+    });
+
+    let history = load_external_file_history(app_state.fs.clone()).await;
+    assert_eq!(
+        history.paths(),
+        &[
+            PathBuf::from(path!("/external/target.rs")),
+            PathBuf::from(path!("/external/old_target.rs")),
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_external_file_history_confirm_records_recent_file(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "project.rs": "" }))
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({
+                "newer.rs": "newer",
+                "older.rs": "older",
+            }),
+        )
+        .await;
+
+    save_external_file_history(
+        app_state.fs.clone(),
+        ExternalFileHistory {
+            paths: vec![
+                PathBuf::from(path!("/external/newer.rs")),
+                PathBuf::from(path!("/external/older.rs")),
+            ],
+        },
+    )
+    .await
+    .expect("saving external file history");
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, "older");
+    cx.run_until_parked();
+    picker.update_in(cx, |picker, window, cx| {
+        assert_matches!(
+            picker.delegate.matches.matches.as_slice(),
+            [Match::Search(_), Match::ExternalHistory { abs_path, .. }, Match::CreateNew(_)]
+                if abs_path == &PathBuf::from(path!("/external/older.rs"))
+        );
+        picker.delegate.set_selected_index(1, window, cx);
+    });
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let Some(active_editor) = workspace.read(cx).active_item_as::<Editor>(cx) else {
+            panic!("expected active editor");
+        };
+        assert_eq!(active_editor.read(cx).title(cx), "older.rs");
+    });
+
+    let history = load_external_file_history(app_state.fs.clone()).await;
+    assert_eq!(
+        history.paths(),
+        &[
+            PathBuf::from(path!("/external/older.rs")),
+            PathBuf::from(path!("/external/newer.rs")),
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_absolute_external_path_fallback_opens_line_suffixed_path(
+    cx: &mut TestAppContext,
+) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "project.rs": "" }))
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({ "target_file.rs": "one\ntwo\nthree" }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    picker
+        .update_in(cx, |picker, window, cx| {
+            picker.delegate.update_matches(
+                format!("{}:2", path!("/external/target_file.rs")),
+                window,
+                cx,
+            )
+        })
+        .await;
+    cx.run_until_parked();
+
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let Some(active_editor) = workspace.read(cx).active_item_as::<Editor>(cx) else {
+            panic!("expected active editor");
+        };
+        assert_eq!(active_editor.read(cx).title(cx), "target_file.rs");
+    });
+
+    let history = load_external_file_history(app_state.fs.clone()).await;
+    assert_eq!(
+        history.paths(),
+        &[PathBuf::from(path!("/external/target_file.rs"))]
+    );
+}
+
+#[gpui::test]
+async fn test_absolute_external_path_fallback_opens_and_records_history(
+    cx: &mut TestAppContext,
+) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "project.rs": "" }))
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({ "target_file.rs": "external" }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    picker
+        .update_in(cx, |picker, window, cx| {
+            picker
+                .delegate
+                .update_matches(path!("/external/target_file.rs").to_string(), window, cx)
+        })
+        .await;
+    cx.run_until_parked();
+
+    picker.update(cx, |picker, _| {
+        assert!(picker.delegate.matches.matches.is_empty());
+    });
+
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
+        assert_eq!(active_editor.read(cx).title(cx), "target_file.rs");
+    });
+
+    let history = load_external_file_history(app_state.fs.clone()).await;
+    assert_eq!(
+        history.paths(),
+        &[PathBuf::from(path!("/external/target_file.rs"))]
+    );
+}
+
+#[gpui::test]
+async fn test_absolute_external_path_fallback_waits_for_no_matches(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "target_file.rs": "project" }))
+        .await;
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/external"),
+            json!({ "target_file.rs": "external" }),
+        )
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    open_file_picker(&workspace, cx);
+    simulate_input(cx, "target_file");
+    cx.run_until_parked();
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
+        assert_eq!(active_editor.read(cx).title(cx), "target_file.rs");
+        assert!(active_editor.read(cx).active_project_path(cx).is_some());
+    });
+
+    let history = load_external_file_history(app_state.fs.clone()).await;
+    assert!(history.paths().is_empty());
+}
+
+#[gpui::test]
+async fn test_home_external_path_fallback_opens_file(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({ "project.rs": "" }))
+        .await;
+
+    let home_file = paths::home_dir().join("target_file.rs");
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(paths::home_dir(), json!({ "target_file.rs": "home" }))
+        .await;
+
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace =
+        multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+
+    let picker = open_file_picker(&workspace, cx);
+    picker
+        .update_in(cx, |picker, window, cx| {
+            picker
+                .delegate
+                .update_matches("~/target_file.rs".to_string(), window, cx)
+        })
+        .await;
+    cx.run_until_parked();
+
+    picker.update(cx, |picker, _| {
+        assert!(picker.delegate.matches.matches.is_empty());
+    });
+
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+
+    cx.read(|cx| {
+        let active_editor = workspace.read(cx).active_item_as::<Editor>(cx).unwrap();
+        assert_eq!(active_editor.read(cx).title(cx), "target_file.rs");
+    });
+
+    let history = load_external_file_history(app_state.fs.clone()).await;
+    assert_eq!(history.paths(), &[home_file]);
+}
+
+#[test]
+fn test_external_file_history_records_most_recent_first() {
+    let mut history = ExternalFileHistory::default();
+
+    history.record(PathBuf::from(path!("/tmp/one.rs")));
+    history.record(PathBuf::from(path!("/tmp/two.rs")));
+    history.record(PathBuf::from(path!("/tmp/one.rs")));
+
+    assert_eq!(
+        history.paths(),
+        &[
+            PathBuf::from(path!("/tmp/one.rs")),
+            PathBuf::from(path!("/tmp/two.rs")),
+        ]
+    );
+}
+
+#[test]
+fn test_external_file_history_trims_to_limit() {
+    let mut history = ExternalFileHistory::default();
+
+    for index in 0..(MAX_EXTERNAL_FILE_HISTORY_ITEMS + 5) {
+        history.record(PathBuf::from(format!("/tmp/{index}.rs")));
+    }
+
+    assert_eq!(history.paths().len(), MAX_EXTERNAL_FILE_HISTORY_ITEMS);
+    assert_eq!(history.paths()[0], PathBuf::from("/tmp/24.rs"));
+    assert_eq!(
+        history.paths()[MAX_EXTERNAL_FILE_HISTORY_ITEMS - 1],
+        PathBuf::from("/tmp/5.rs")
     );
 }
 
@@ -4601,6 +5167,7 @@ fn collect_search_matches(picker: &Picker<FileFinderDelegate>) -> SearchEntries 
                 search_entries.search_matches.push(path_match.0.clone());
             }
             Match::CreateNew(_) => {}
+            Match::ExternalHistory { .. } | Match::ExternalPath { .. } => {}
             Match::Channel { .. } => {}
         }
     }
@@ -4635,6 +5202,9 @@ fn assert_match_at_position(
     let match_file_name = match &match_item {
         Match::History { path, .. } => path.absolute.file_name().and_then(|s| s.to_str()),
         Match::Search(path_match) => path_match.0.path.file_name(),
+        Match::ExternalHistory { abs_path, .. } | Match::ExternalPath { abs_path, .. } => {
+            abs_path.file_name().and_then(|s| s.to_str())
+        }
         Match::CreateNew(project_path) => project_path.path.file_name(),
         Match::Channel { channel_name, .. } => Some(channel_name.as_str()),
     }
